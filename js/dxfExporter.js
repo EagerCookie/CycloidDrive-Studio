@@ -1,7 +1,389 @@
 /**
  * Экспортер геометрии в формат AutoCAD DXF (R12 / 2000 ASCII)
- * Поддерживает слои, замкнутые полилинии (POLYLINE) и окружности (CIRCLE).
+ * Поддерживает слои, дуги Bi-Arc (LWPOLYLINE с Bulge), сплайны NURBS (SPLINE),
+ * классические полилинии (POLYLINE) и окружности (CIRCLE).
  */
+
+/**
+ * Внутренний построитель валидного DXF-документа (AC1015 AutoCAD 2000 или AC1009 R12)
+ */
+class DxfDocument {
+  constructor(acadVer = "AC1015", layers = []) {
+    this.acadVer = acadVer;
+    this.layers = layers;
+    this._handleCounter = 1;
+    this._entities = "";
+    this._minX = Infinity;
+    this._minY = Infinity;
+    this._maxX = -Infinity;
+    this._maxY = -Infinity;
+
+    // Резервируем базовые handle-идентификаторы для структуры AC1015
+    if (this.isAc1015) {
+      this.hRootDict = this.nextHandle();
+      this.hAcadGroupDict = this.nextHandle();
+      this.hPlotStyleDict = this.nextHandle();
+      this.hPlotStyleNormal = this.nextHandle();
+
+      this.hVportTable = this.nextHandle();
+      this.hVportActive = this.nextHandle();
+
+      this.hLtypeTable = this.nextHandle();
+      this.hLtypeByBlock = this.nextHandle();
+      this.hLtypeByLayer = this.nextHandle();
+      this.hLtypeContinuous = this.nextHandle();
+
+      this.hLayerTable = this.nextHandle();
+      this.layerHandles = this.layers.map(() => this.nextHandle());
+
+      this.hStyleTable = this.nextHandle();
+      this.hStyleStandard = this.nextHandle();
+
+      this.hViewTable = this.nextHandle();
+      this.hUcsTable = this.nextHandle();
+
+      this.hAppidTable = this.nextHandle();
+      this.hAppidAcad = this.nextHandle();
+
+      this.hDimstyleTable = this.nextHandle();
+      this.hDimstyleStandard = this.nextHandle();
+
+      this.hBrTable = this.nextHandle();
+      this.hModelSpaceRec = this.nextHandle();
+      this.hPaperSpaceRec = this.nextHandle();
+
+      this.hMsBlock = this.nextHandle();
+      this.hMsEndblk = this.nextHandle();
+      this.hPsBlock = this.nextHandle();
+      this.hPsEndblk = this.nextHandle();
+    }
+  }
+
+  get isAc1015() {
+    return this.acadVer === "AC1015";
+  }
+
+  nextHandle() {
+    return (this._handleCounter++).toString(16).toUpperCase();
+  }
+
+  trackPoint(x, y) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    if (x < this._minX) this._minX = x;
+    if (y < this._minY) this._minY = y;
+    if (x > this._maxX) this._maxX = x;
+    if (y > this._maxY) this._maxY = y;
+  }
+
+  addRawEntity(str) {
+    this._entities += str;
+  }
+
+  addCircle(cx, cy, radius, layerName) {
+    this.trackPoint(cx - radius, cy - radius);
+    this.trackPoint(cx + radius, cy + radius);
+
+    let s = "0\nCIRCLE\n";
+    if (this.isAc1015) {
+      s += `5\n${this.nextHandle()}\n`;
+      s += `330\n${this.hModelSpaceRec}\n`;
+      s += "100\nAcDbEntity\n";
+      s += `8\n${layerName}\n`;
+      s += "100\nAcDbCircle\n";
+    } else {
+      s += `8\n${layerName}\n`;
+    }
+    s += `10\n${cx.toFixed(4)}\n`;
+    s += `20\n${cy.toFixed(4)}\n`;
+    s += "30\n0.0\n";
+    s += `40\n${radius.toFixed(4)}\n`;
+    this._entities += s;
+  }
+
+  addLwPolyline(vertices, layerName, closed = true) {
+    if (!vertices || vertices.length === 0) return;
+    for (const v of vertices) {
+      this.trackPoint(v.x, v.y);
+    }
+
+    if (!this.isAc1015) {
+      // В режиме R12 используем классическую POLYLINE (поддерживает bulge 42 на VERTEX)
+      this.addPolyline(vertices, layerName, closed);
+      return;
+    }
+
+    let s = "0\nLWPOLYLINE\n";
+    s += `5\n${this.nextHandle()}\n`;
+    s += `330\n${this.hModelSpaceRec}\n`;
+    s += "100\nAcDbEntity\n";
+    s += `8\n${layerName}\n`;
+    s += "100\nAcDbPolyline\n";
+    s += `90\n${vertices.length}\n`;
+    s += `70\n${closed ? 1 : 0}\n`;
+    s += "43\n0.0\n";
+    for (let i = 0; i < vertices.length; i++) {
+      s += `10\n${vertices[i].x.toFixed(4)}\n`;
+      s += `20\n${vertices[i].y.toFixed(4)}\n`;
+      if (vertices[i].bulge && Math.abs(vertices[i].bulge) > 1e-6) {
+        s += `42\n${vertices[i].bulge.toFixed(6)}\n`;
+      }
+    }
+    this._entities += s;
+  }
+
+  addPolyline(points, layerName, closed = true) {
+    if (!points || points.length === 0) return;
+    for (const p of points) {
+      this.trackPoint(p.x, p.y);
+    }
+
+    let s = "0\nPOLYLINE\n";
+    if (this.isAc1015) {
+      s += `5\n${this.nextHandle()}\n`;
+      s += `330\n${this.hModelSpaceRec}\n`;
+      s += "100\nAcDbEntity\n";
+      s += `8\n${layerName}\n`;
+      s += "100\nAcDb2dPolyline\n";
+    } else {
+      s += `8\n${layerName}\n`;
+    }
+    s += `66\n1\n70\n${closed ? 1 : 0}\n`;
+    s += "10\n0.0\n20\n0.0\n30\n0.0\n";
+
+    for (let i = 0; i < points.length; i++) {
+      s += "0\nVERTEX\n";
+      if (this.isAc1015) {
+        s += `5\n${this.nextHandle()}\n`;
+        s += `330\n${this.hModelSpaceRec}\n`;
+        s += "100\nAcDbEntity\n";
+        s += `8\n${layerName}\n`;
+        s += "100\nAcDbVertex\n";
+        s += "100\nAcDb2dVertex\n";
+      } else {
+        s += `8\n${layerName}\n`;
+      }
+      s += `10\n${points[i].x.toFixed(4)}\n`;
+      s += `20\n${points[i].y.toFixed(4)}\n`;
+      s += "30\n0.0\n";
+      if (points[i].bulge && Math.abs(points[i].bulge) > 1e-6) {
+        s += `42\n${points[i].bulge.toFixed(6)}\n`;
+      }
+    }
+
+    s += "0\nSEQEND\n";
+    if (this.isAc1015) {
+      s += `5\n${this.nextHandle()}\n`;
+      s += `330\n${this.hModelSpaceRec}\n`;
+      s += "100\nAcDbEntity\n";
+      s += `8\n${layerName}\n`;
+    }
+    this._entities += s;
+  }
+
+  addSpline(fitLoopPoints, controlPoints, knots, layerName) {
+    if (!fitLoopPoints || fitLoopPoints.length === 0) return;
+    for (const p of fitLoopPoints) {
+      this.trackPoint(p.x, p.y);
+    }
+
+    let s = "0\nSPLINE\n";
+    if (this.isAc1015) {
+      s += `5\n${this.nextHandle()}\n`;
+      s += `330\n${this.hModelSpaceRec}\n`;
+      s += "100\nAcDbEntity\n";
+      s += `8\n${layerName}\n`;
+      s += "100\nAcDbSpline\n";
+    } else {
+      s += `8\n${layerName}\n`;
+    }
+    s += "210\n0.0\n220\n0.0\n230\n1.0\n";
+    s += "70\n9\n"; // 1 (closed) + 8 (planar)
+    s += "71\n3\n"; // Степень 3
+    s += `72\n${knots.length}\n`;
+    s += `73\n${controlPoints.length}\n`;
+    s += `74\n${fitLoopPoints.length}\n`;
+    s += "42\n0.0000001\n";
+    s += "43\n0.0000001\n";
+    s += "44\n0.0000000001\n";
+
+    for (let i = 0; i < knots.length; i++) {
+      s += `40\n${knots[i].toFixed(6)}\n`;
+    }
+    for (let i = 0; i < controlPoints.length; i++) {
+      s += `10\n${controlPoints[i].x.toFixed(6)}\n`;
+      s += `20\n${controlPoints[i].y.toFixed(6)}\n`;
+      s += "30\n0.0\n";
+    }
+    for (let i = 0; i < fitLoopPoints.length; i++) {
+      s += `11\n${fitLoopPoints[i].x.toFixed(6)}\n`;
+      s += `21\n${fitLoopPoints[i].y.toFixed(6)}\n`;
+      s += "31\n0.0\n";
+    }
+    this._entities += s;
+  }
+
+  _buildHeader() {
+    const minX = Number.isFinite(this._minX) ? this._minX : 0.0;
+    const minY = Number.isFinite(this._minY) ? this._minY : 0.0;
+    const maxX = Number.isFinite(this._maxX) ? this._maxX : 100.0;
+    const maxY = Number.isFinite(this._maxY) ? this._maxY : 100.0;
+
+    let h = "0\nSECTION\n2\nHEADER\n";
+    h += `9\n$ACADVER\n1\n${this.acadVer}\n`;
+
+    if (this.isAc1015) {
+      h += "9\n$DWGCODEPAGE\n3\nANSI_1252\n";
+      h += "9\n$INSBASE\n10\n0.0\n20\n0.0\n30\n0.0\n";
+      h += `9\n$EXTMIN\n10\n${minX.toFixed(4)}\n20\n${minY.toFixed(4)}\n30\n0.0\n`;
+      h += `9\n$EXTMAX\n10\n${maxX.toFixed(4)}\n20\n${maxY.toFixed(4)}\n30\n0.0\n`;
+      h += "9\n$MEASUREMENT\n70\n1\n"; // 1 = Metric
+      h += "9\n$INSUNITS\n70\n4\n";    // 4 = Millimeters
+      h += `9\n$HANDSEED\n5\n${this.nextHandle()}\n`;
+    } else {
+      h += `9\n$EXTMIN\n10\n${minX.toFixed(4)}\n20\n${minY.toFixed(4)}\n30\n0.0\n`;
+      h += `9\n$EXTMAX\n10\n${maxX.toFixed(4)}\n20\n${maxY.toFixed(4)}\n30\n0.0\n`;
+    }
+
+    h += "0\nENDSEC\n";
+    return h;
+  }
+
+  _buildClasses() {
+    if (!this.isAc1015) return "";
+    let c = "0\nSECTION\n2\nCLASSES\n";
+    c += "0\nCLASS\n1\nACDBDICTIONARYWDFLT\n2\nAcDbDictionaryWithDefault\n3\nObjectDBX Classes\n90\n0\n280\n0\n281\n0\n";
+    c += "0\nCLASS\n1\nACDBPLACEHOLDER\n2\nAcDbPlaceHolder\n3\nObjectDBX Classes\n90\n0\n280\n0\n281\n0\n";
+    c += "0\nENDSEC\n";
+    return c;
+  }
+
+  _buildTables() {
+    if (!this.isAc1015) {
+      let t = "0\nSECTION\n2\nTABLES\n";
+      t += "0\nTABLE\n2\nLTYPE\n70\n1\n";
+      t += "0\nLTYPE\n2\nCONTINUOUS\n70\n0\n3\nSolid line\n72\n65\n73\n0\n40\n0.0\n";
+      t += "0\nENDTAB\n";
+      t += `0\nTABLE\n2\nLAYER\n70\n${this.layers.length}\n`;
+      for (const l of this.layers) {
+        t += `0\nLAYER\n2\n${l.name}\n70\n0\n62\n${l.color}\n6\nCONTINUOUS\n`;
+      }
+      t += "0\nENDTAB\n0\nENDSEC\n";
+      return t;
+    }
+
+    let t = "0\nSECTION\n2\nTABLES\n";
+
+    // 1. VPORT
+    t += `0\nTABLE\n2\nVPORT\n5\n${this.hVportTable}\n330\n0\n100\nAcDbSymbolTable\n70\n1\n`;
+    t += `0\nVPORT\n5\n${this.hVportActive}\n330\n${this.hVportTable}\n100\nAcDbSymbolTableRecord\n100\nAcDbViewportTableRecord\n`;
+    t += "2\n*ACTIVE\n70\n0\n10\n0.0\n20\n0.0\n11\n1.0\n21\n1.0\n12\n0.0\n22\n0.0\n";
+    t += "13\n0.0\n23\n0.0\n14\n10.0\n24\n10.0\n15\n10.0\n25\n10.0\n";
+    t += "16\n0.0\n26\n0.0\n36\n1.0\n17\n0.0\n27\n0.0\n37\n0.0\n";
+    t += "40\n100.0\n41\n1.5\n42\n50.0\n43\n0.0\n44\n0.0\n50\n0.0\n51\n0.0\n";
+    t += "71\n0\n72\n100\n73\n1\n74\n3\n75\n0\n76\n0\n77\n0\n78\n0\n";
+    t += "0\nENDTAB\n";
+
+    // 2. LTYPE
+    t += `0\nTABLE\n2\nLTYPE\n5\n${this.hLtypeTable}\n330\n0\n100\nAcDbSymbolTable\n70\n3\n`;
+    const ltypes = [
+      { h: this.hLtypeByBlock, name: "ByBlock", desc: "" },
+      { h: this.hLtypeByLayer, name: "ByLayer", desc: "" },
+      { h: this.hLtypeContinuous, name: "Continuous", desc: "Solid line" }
+    ];
+    for (const lt of ltypes) {
+      t += `0\nLTYPE\n5\n${lt.h}\n330\n${this.hLtypeTable}\n100\nAcDbSymbolTableRecord\n100\nAcDbLinetypeTableRecord\n`;
+      t += `2\n${lt.name}\n70\n0\n3\n${lt.desc}\n72\n65\n73\n0\n40\n0.0\n`;
+    }
+    t += "0\nENDTAB\n";
+
+    // 3. LAYER
+    t += `0\nTABLE\n2\nLAYER\n5\n${this.hLayerTable}\n330\n0\n100\nAcDbSymbolTable\n70\n${this.layers.length}\n`;
+    for (let i = 0; i < this.layers.length; i++) {
+      const l = this.layers[i];
+      t += `0\nLAYER\n5\n${this.layerHandles[i]}\n330\n${this.hLayerTable}\n100\nAcDbSymbolTableRecord\n100\nAcDbLayerTableRecord\n`;
+      t += `2\n${l.name}\n70\n0\n62\n${l.color}\n6\nContinuous\n290\n1\n370\n-3\n390\n${this.hPlotStyleNormal}\n`;
+    }
+    t += "0\nENDTAB\n";
+
+    // 4. STYLE
+    t += `0\nTABLE\n2\nSTYLE\n5\n${this.hStyleTable}\n330\n0\n100\nAcDbSymbolTable\n70\n1\n`;
+    t += `0\nSTYLE\n5\n${this.hStyleStandard}\n330\n${this.hStyleTable}\n100\nAcDbSymbolTableRecord\n100\nAcDbTextStyleTableRecord\n`;
+    t += "2\nStandard\n70\n0\n40\n0.0\n41\n1.0\n50\n0.0\n71\n0\n42\n2.5\n3\ntxt\n4\n\n";
+    t += "0\nENDTAB\n";
+
+    // 5. VIEW
+    t += `0\nTABLE\n2\nVIEW\n5\n${this.hViewTable}\n330\n0\n100\nAcDbSymbolTable\n70\n0\n0\nENDTAB\n`;
+
+    // 6. UCS
+    t += `0\nTABLE\n2\nUCS\n5\n${this.hUcsTable}\n330\n0\n100\nAcDbSymbolTable\n70\n0\n0\nENDTAB\n`;
+
+    // 7. APPID
+    t += `0\nTABLE\n2\nAPPID\n5\n${this.hAppidTable}\n330\n0\n100\nAcDbSymbolTable\n70\n1\n`;
+    t += `0\nAPPID\n5\n${this.hAppidAcad}\n330\n${this.hAppidTable}\n100\nAcDbSymbolTableRecord\n100\nAcDbRegAppTableRecord\n`;
+    t += "2\nACAD\n70\n0\n0\nENDTAB\n";
+
+    // 8. DIMSTYLE (в AC1015 запись DIMSTYLE использует код 105 для handle)
+    t += `0\nTABLE\n2\nDIMSTYLE\n5\n${this.hDimstyleTable}\n330\n0\n100\nAcDbSymbolTable\n70\n1\n100\nAcDbDimStyleTable\n71\n1\n`;
+    t += `0\nDIMSTYLE\n105\n${this.hDimstyleStandard}\n330\n${this.hDimstyleTable}\n100\nAcDbSymbolTableRecord\n100\nAcDbDimStyleTableRecord\n`;
+    t += `2\nStandard\n70\n0\n40\n1.0\n41\n2.5\n42\n0.625\n43\n3.75\n44\n1.25\n140\n2.5\n141\n2.5\n147\n0.625\n77\n0\n271\n2\n272\n2\n274\n2\n340\n${this.hStyleStandard}\n`;
+    t += "0\nENDTAB\n";
+
+    // 9. BLOCK_RECORD
+    t += `0\nTABLE\n2\nBLOCK_RECORD\n5\n${this.hBrTable}\n330\n0\n100\nAcDbSymbolTable\n70\n2\n`;
+    t += `0\nBLOCK_RECORD\n5\n${this.hModelSpaceRec}\n330\n${this.hBrTable}\n100\nAcDbSymbolTableRecord\n100\nAcDbBlockTableRecord\n2\n*Model_Space\n340\n0\n`;
+    t += `0\nBLOCK_RECORD\n5\n${this.hPaperSpaceRec}\n330\n${this.hBrTable}\n100\nAcDbSymbolTableRecord\n100\nAcDbBlockTableRecord\n2\n*Paper_Space\n340\n0\n`;
+    t += "0\nENDTAB\n";
+
+    t += "0\nENDSEC\n";
+    return t;
+  }
+
+  _buildBlocks() {
+    if (!this.isAc1015) return "";
+    let b = "0\nSECTION\n2\nBLOCKS\n";
+
+    b += `0\nBLOCK\n5\n${this.hMsBlock}\n330\n${this.hModelSpaceRec}\n100\nAcDbEntity\n8\n0\n100\nAcDbBlockBegin\n`;
+    b += "2\n*Model_Space\n70\n0\n10\n0.0\n20\n0.0\n30\n0.0\n3\n*Model_Space\n1\n\n";
+    b += `0\nENDBLK\n5\n${this.hMsEndblk}\n330\n${this.hModelSpaceRec}\n100\nAcDbEntity\n8\n0\n100\nAcDbBlockEnd\n`;
+
+    b += `0\nBLOCK\n5\n${this.hPsBlock}\n330\n${this.hPaperSpaceRec}\n100\nAcDbEntity\n67\n1\n8\n0\n100\nAcDbBlockBegin\n`;
+    b += "2\n*Paper_Space\n70\n0\n10\n0.0\n20\n0.0\n30\n0.0\n3\n*Paper_Space\n1\n\n";
+    b += `0\nENDBLK\n5\n${this.hPsEndblk}\n330\n${this.hPaperSpaceRec}\n100\nAcDbEntity\n67\n1\n8\n0\n100\nAcDbBlockEnd\n`;
+
+    b += "0\nENDSEC\n";
+    return b;
+  }
+
+  _buildObjects() {
+    if (!this.isAc1015) return "";
+    let o = "0\nSECTION\n2\nOBJECTS\n";
+
+    o += `0\nDICTIONARY\n5\n${this.hRootDict}\n330\n0\n100\nAcDbDictionary\n281\n1\n`;
+    o += `3\nACAD_GROUP\n350\n${this.hAcadGroupDict}\n`;
+    o += `3\nACAD_PLOTSTYLENAME\n350\n${this.hPlotStyleDict}\n`;
+
+    o += `0\nDICTIONARY\n5\n${this.hAcadGroupDict}\n330\n${this.hRootDict}\n100\nAcDbDictionary\n281\n1\n`;
+
+    o += `0\nACDBDICTIONARYWDFLT\n5\n${this.hPlotStyleDict}\n330\n${this.hRootDict}\n100\nAcDbDictionary\n281\n1\n`;
+    o += `3\nNormal\n350\n${this.hPlotStyleNormal}\n100\nAcDbDictionaryWithDefault\n340\n${this.hPlotStyleNormal}\n`;
+
+    o += `0\nACDBPLACEHOLDER\n5\n${this.hPlotStyleNormal}\n330\n${this.hPlotStyleDict}\n`;
+
+    o += "0\nENDSEC\n";
+    return o;
+  }
+
+  toString() {
+    const tables = this._buildTables();
+    const blocks = this._buildBlocks();
+    const entities = `0\nSECTION\n2\nENTITIES\n${this._entities}0\nENDSEC\n`;
+    const objects = this._buildObjects();
+    const classes = this._buildClasses();
+    // HEADER строим последним, чтобы $HANDSEED был строго больше всех выданных handle
+    const header = this._buildHeader();
+    return `${header}${classes}${tables}${blocks}${entities}${objects}0\nEOF\n`;
+  }
+}
 
 export class DxfExporter {
   /**
@@ -38,16 +420,9 @@ export class DxfExporter {
       biarcTolerance = 0.005 // допустимая погрешность аппроксимации дугами в мм
     } = options;
 
-    let dxf = "";
-
-    // 1. Секция HEADER
     // Для сплайнов (SPLINE) и легковесных полилиний (LWPOLYLINE с Bulge) используем AC1015 (AutoCAD 2000),
     // для чистой дискретной полилинии - AC1009 (AutoCAD R12).
     const acadVer = curveType === "polyline" ? "AC1009" : "AC1015";
-    dxf += "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\n" + acadVer + "\n0\nENDSEC\n";
-
-    // 2. Секция TABLES (Слои с наглядными цветами AutoCAD)
-    dxf += "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n10\n";
 
     const layers = [
       { name: "0", color: 7 },                      // Белый
@@ -62,18 +437,7 @@ export class DxfExporter {
       { name: "ECCENTRIC_CAM", color: 6 }           // Пурпурный (кулачки эксцентрика)
     ];
 
-    for (const l of layers) {
-      dxf += "0\nLAYER\n";
-      dxf += `2\n${l.name}\n`;
-      dxf += "70\n0\n";
-      dxf += `62\n${l.color}\n`;
-      dxf += "6\nCONTINUOUS\n";
-    }
-
-    dxf += "0\nENDTAB\n0\nENDSEC\n";
-
-    // 3. Секция ENTITIES
-    dxf += "0\nSECTION\n2\nENTITIES\n";
+    const doc = new DxfDocument(acadVer, layers);
 
     if (exportMode === "disc_only") {
       // =========================================================================
@@ -81,14 +445,14 @@ export class DxfExporter {
       // Диск строго центрирован в (0,0) относительно своей оси вращения
       // =========================================================================
       if (discPoints && discPoints.length > 0) {
-        dxf += this.formatDiscCurve(discPoints, "CAM_DISC_1", curveType, biarcTolerance);
+        this.emitDiscCurve(doc, discPoints, "CAM_DISC_1", curveType, biarcTolerance);
       }
       if (includeBore && camBoreRadius > 0) {
-        dxf += this.circleToDxf(0.0, 0.0, camBoreRadius, "BORE_HOLE");
+        doc.addCircle(0.0, 0.0, camBoreRadius, "BORE_HOLE");
       }
       if (includeCarrierHoles && carrierHoles.length > 0) {
         for (const h of carrierHoles) {
-          dxf += this.circleToDxf(h.x, h.y, h.radius, "CARRIER_HOLES");
+          doc.addCircle(h.x, h.y, h.radius, "CARRIER_HOLES");
         }
       }
     } else if (exportMode === "sheet_layout") {
@@ -100,14 +464,14 @@ export class DxfExporter {
 
       // Деталь 1: Диск 1 в (0, 0)
       if (discPoints && discPoints.length > 0) {
-        dxf += this.formatDiscCurve(discPoints, "CAM_DISC_1", curveType, biarcTolerance);
+        this.emitDiscCurve(doc, discPoints, "CAM_DISC_1", curveType, biarcTolerance);
       }
       if (includeBore && camBoreRadius > 0) {
-        dxf += this.circleToDxf(0.0, 0.0, camBoreRadius, "BORE_HOLE");
+        doc.addCircle(0.0, 0.0, camBoreRadius, "BORE_HOLE");
       }
       if (includeCarrierHoles && carrierHoles.length > 0) {
         for (const h of carrierHoles) {
-          dxf += this.circleToDxf(h.x, h.y, h.radius, "CARRIER_HOLES");
+          doc.addCircle(h.x, h.y, h.radius, "CARRIER_HOLES");
         }
       }
 
@@ -122,13 +486,13 @@ export class DxfExporter {
           x: (p.x * cosP - p.y * sinP) + spacing,
           y: p.x * sinP + p.y * cosP
         }));
-        dxf += this.formatDiscCurve(d2Pts, "CAM_DISC_2", curveType, biarcTolerance);
+        this.emitDiscCurve(doc, d2Pts, "CAM_DISC_2", curveType, biarcTolerance);
         if (includeBore && camBoreRadius > 0) {
-          dxf += this.circleToDxf(spacing, 0.0, camBoreRadius, "BORE_HOLE");
+          doc.addCircle(spacing, 0.0, camBoreRadius, "BORE_HOLE");
         }
         if (includeCarrierHoles && carrierHoles.length > 0) {
           for (const h of carrierHoles) {
-            dxf += this.circleToDxf(h.x + spacing, h.y, h.radius, "CARRIER_HOLES");
+            doc.addCircle(h.x + spacing, h.y, h.radius, "CARRIER_HOLES");
           }
         }
       }
@@ -136,28 +500,28 @@ export class DxfExporter {
       // Деталь 3: Ролики статора в (-spacing, 0)
       if (includeStator && statorRollers.length > 0) {
         for (const r of statorRollers) {
-          dxf += this.circleToDxf(r.x - spacing, r.y, r.radius, "STATOR_ROLLERS");
+          doc.addCircle(r.x - spacing, r.y, r.radius, "STATOR_ROLLERS");
         }
-        dxf += this.circleToDxf(-spacing, 0, 1.5, "STATOR_CENTER");
+        doc.addCircle(-spacing, 0, 1.5, "STATOR_CENTER");
       }
 
       // Деталь 4: Эксцентрик на вал в (0, +spacing)
       if (includeEccentric && eccentric) {
-        dxf += this.formatEccentricCam(eccentric, E, dualDisc, 0.0, spacing);
+        this.emitEccentricCam(doc, eccentric, E, dualDisc, 0.0, spacing);
       }
 
       // Деталь 5: Пальцы водила в (0, -spacing)
       if (includeCarrierPins && carrierN > 0) {
         for (let i = 0; i < carrierN; i++) {
           const a = (2 * Math.PI * i) / carrierN;
-          dxf += this.circleToDxf(
+          doc.addCircle(
             carrierR * Math.cos(a),
             carrierR * Math.sin(a) - spacing,
             carrierPinRadius,
             "CARRIER_PINS"
           );
         }
-        dxf += this.circleToDxf(0.0, -spacing, 1.5, "STATOR_CENTER");
+        doc.addCircle(0.0, -spacing, 1.5, "STATOR_CENTER");
       }
     } else {
       // =========================================================================
@@ -169,25 +533,25 @@ export class DxfExporter {
       // А) Ролики статора (неподвижный корпус, центр 0,0)
       if (includeStator && statorRollers.length > 0) {
         for (const r of statorRollers) {
-          dxf += this.circleToDxf(r.x, r.y, r.radius, "STATOR_ROLLERS");
+          doc.addCircle(r.x, r.y, r.radius, "STATOR_ROLLERS");
         }
-        dxf += this.circleToDxf(0.0, 0.0, 1.5, "STATOR_CENTER");
+        doc.addCircle(0.0, 0.0, 1.5, "STATOR_CENTER");
       }
 
       // Б) Циклоидный диск 1: смещен строго на (+E, 0) вдоль оси X
       if (includeDisc1 && discPoints && discPoints.length > 0) {
         const shiftedDisc1 = discPoints.map(p => ({ x: p.x + E, y: p.y }));
-        dxf += this.formatDiscCurve(shiftedDisc1, "CAM_DISC_1", curveType, biarcTolerance);
+        this.emitDiscCurve(doc, shiftedDisc1, "CAM_DISC_1", curveType, biarcTolerance);
 
         // Отверстие подшипника диска 1 в (+E, 0)
         if (includeBore && camBoreRadius > 0) {
-          dxf += this.circleToDxf(E, 0.0, camBoreRadius, "CAM_DISC_1");
+          doc.addCircle(E, 0.0, camBoreRadius, "CAM_DISC_1");
         }
 
         // Отверстия под пальцы в диске 1 (смещены на +E)
         if (includeCarrierHoles && carrierHoles.length > 0) {
           for (const h of carrierHoles) {
-            dxf += this.circleToDxf(h.x + E, h.y, h.radius, "CARRIER_HOLES");
+            doc.addCircle(h.x + E, h.y, h.radius, "CARRIER_HOLES");
           }
         }
       }
@@ -203,11 +567,11 @@ export class DxfExporter {
           x: (p.x * cosP - p.y * sinP) - E,
           y: p.x * sinP + p.y * cosP
         }));
-        dxf += this.formatDiscCurve(shiftedDisc2, "CAM_DISC_2", curveType, biarcTolerance);
+        this.emitDiscCurve(doc, shiftedDisc2, "CAM_DISC_2", curveType, biarcTolerance);
 
         // Отверстие подшипника диска 2 в (-E, 0)
         if (includeBore && camBoreRadius > 0) {
-          dxf += this.circleToDxf(-E, 0.0, camBoreRadius, "CAM_DISC_2");
+          doc.addCircle(-E, 0.0, camBoreRadius, "CAM_DISC_2");
         }
 
         // Отверстия под пальцы в диске 2:
@@ -216,7 +580,7 @@ export class DxfExporter {
         // отверстия Диска 2 должны быть смещены на -E, но НЕ повернуты на угол phi!
         if (includeCarrierHoles && carrierHoles.length > 0) {
           for (const h of carrierHoles) {
-            dxf += this.circleToDxf(
+            doc.addCircle(
               h.x - E,
               h.y,
               h.radius,
@@ -231,7 +595,7 @@ export class DxfExporter {
       if (includeCarrierPins && carrierN > 0) {
         for (let i = 0; i < carrierN; i++) {
           const a = (2 * Math.PI * i) / carrierN;
-          dxf += this.circleToDxf(
+          doc.addCircle(
             carrierR * Math.cos(a),
             carrierR * Math.sin(a),
             carrierPinRadius,
@@ -242,12 +606,36 @@ export class DxfExporter {
 
       // Д) Эксцентрик на вал двигателя: ось в (0,0), шейка 1 на (+E, 0), шейка 2 на (-E, 0)
       if (includeEccentric && eccentric) {
-        dxf += this.formatEccentricCam(eccentric, E, dualDisc, 0.0, 0.0);
+        this.emitEccentricCam(doc, eccentric, E, dualDisc, 0.0, 0.0);
       }
     }
 
-    dxf += "0\nENDSEC\n0\nEOF\n";
-    return dxf;
+    return doc.toString();
+  }
+
+  static emitDiscCurve(doc, points, layerName, curveType = "biarc", biarcTolerance = 0.005) {
+    if (!points || points.length === 0) return;
+
+    if (curveType === "biarc") {
+      const { arcs } = this.fitBiArcs(points, biarcTolerance);
+      doc.addLwPolyline(arcs, layerName, true);
+    } else if (curveType === "spline") {
+      const { fitLoopPoints, controlPoints, knots } = this.buildClosedCubicSpline(points);
+      doc.addSpline(fitLoopPoints, controlPoints, knots, layerName);
+    } else {
+      const cleanPts = this._dedupeClosedPoints(points);
+      doc.addPolyline(cleanPts, layerName, true);
+    }
+  }
+
+  static _dedupeClosedPoints(points) {
+    if (!points || points.length < 2) return points || [];
+    const last = points[points.length - 1];
+    const first = points[0];
+    if (Math.hypot(first.x - last.x, first.y - last.y) < 1e-6) {
+      return points.slice(0, -1);
+    }
+    return points;
   }
 
   static profileCurveToDxf(points, layerName, curveType = "biarc", biarcTolerance = 0.005) {
@@ -279,12 +667,13 @@ export class DxfExporter {
    */
   static fitBiArcs(points, tolerance = 0.005) {
     if (!points || points.length < 3) {
-      return { arcs: points.map(p => ({ x: p.x, y: p.y, bulge: 0 })), globalMaxErr: 0 };
+      return { arcs: (points || []).map(p => ({ x: p.x, y: p.y, bulge: 0 })), globalMaxErr: 0 };
     }
 
     // Определяем длину уникальных точек (если последняя совпадает с первой)
     const isClosed = Math.hypot(points[0].x - points[points.length - 1].x, points[0].y - points[points.length - 1].y) < 1e-6;
     const N = isClosed ? points.length - 1 : points.length;
+    const getPt = (idx) => points[idx % N];
 
     const arcs = [];
     let i = 0;
@@ -301,9 +690,9 @@ export class DxfExporter {
     };
 
     const getBulge = (p1, p2, p3, c) => {
-      let a1 = Math.atan2(p1.y - c.uy, p1.x - c.ux);
-      let a2 = Math.atan2(p2.y - c.uy, p2.x - c.ux);
-      let a3 = Math.atan2(p3.y - c.uy, p3.x - c.ux);
+      const a1 = Math.atan2(p1.y - c.uy, p1.x - c.ux);
+      const a2 = Math.atan2(p2.y - c.uy, p2.x - c.ux);
+      const a3 = Math.atan2(p3.y - c.uy, p3.x - c.ux);
       let d2 = a2 - a1;
       while (d2 < 0) d2 += 2 * Math.PI;
       while (d2 >= 2 * Math.PI) d2 -= 2 * Math.PI;
@@ -312,7 +701,7 @@ export class DxfExporter {
       while (d3 >= 2 * Math.PI) d3 -= 2 * Math.PI;
       const isCCW = (d2 < d3);
       const sweep = isCCW ? d3 : (2 * Math.PI - d3);
-      if (sweep > Math.PI * 0.95) return 0;
+      if (sweep > Math.PI * 0.95) return null;
       const bulge = Math.tan(sweep / 4);
       return isCCW ? bulge : -bulge;
     };
@@ -326,19 +715,26 @@ export class DxfExporter {
       const maxLookahead = Math.min(i + 150, N);
       for (let k = i + 2; k <= maxLookahead; k++) {
         const mid = Math.floor((i + k) / 2);
-        const c = getCircle(points[i], points[mid], points[k]);
+        const pStart = getPt(i);
+        const pMid = getPt(mid);
+        const pEnd = getPt(k);
+        const c = getCircle(pStart, pMid, pEnd);
         if (!c) break;
+
+        const bulge = getBulge(pStart, pMid, pEnd, c);
+        if (bulge === null) break;
 
         let maxErr = 0;
         for (let j = i + 1; j < k; j++) {
-          const d = Math.abs(Math.hypot(points[j].x - c.ux, points[j].y - c.uy) - c.R);
+          const pj = getPt(j);
+          const d = Math.abs(Math.hypot(pj.x - c.ux, pj.y - c.uy) - c.R);
           if (d > maxErr) maxErr = d;
           if (maxErr > tolerance) break;
         }
 
         if (maxErr <= tolerance) {
           bestK = k;
-          bestBulge = getBulge(points[i], points[mid], points[k], c);
+          bestBulge = bulge;
           bestMaxErr = maxErr;
         } else {
           break;
@@ -347,8 +743,8 @@ export class DxfExporter {
 
       if (bestMaxErr > globalMaxErr) globalMaxErr = bestMaxErr;
       arcs.push({
-        x: points[i].x,
-        y: points[i].y,
+        x: getPt(i).x,
+        y: getPt(i).y,
         bulge: bestBulge
       });
       i = bestK;
@@ -378,32 +774,118 @@ export class DxfExporter {
   }
 
   /**
-   * Сформировать DXF сущность сплайна (SPLINE) через опорные точки (Fit Points)
+   * Построить точный замкнутый кубический B-сплайн (узлы + контрольные точки + опорные точки)
+   * методом периодической сплайн-интерполяции с приведением к зажатому узловому вектору.
+   */
+  static buildClosedCubicSpline(points, sampleStep = 10) {
+    const isClosed = Math.hypot(points[0].x - points[points.length - 1].x, points[0].y - points[points.length - 1].y) < 1e-6;
+    const N = isClosed ? points.length - 1 : points.length;
+    const step = N >= 30 ? sampleStep : Math.max(1, Math.floor(N / 12));
+
+    const Q = [];
+    for (let i = 0; i < N; i += step) {
+      Q.push(points[i]);
+    }
+    const n = Q.length;
+
+    if (n < 3) {
+      const fitLoopPoints = [...Q, Q[0]];
+      return {
+        fitLoopPoints,
+        controlPoints: fitLoopPoints,
+        knots: [0, 0, 0, 0, 1, 1, 1, 1].slice(0, fitLoopPoints.length + 4)
+      };
+    }
+
+    // Решаем циклическую трёхдиагональную систему C_{i-1} + 4 C_i + C_{i+1} = 6 Q_i
+    // методом прогонки + формулой Шермана-Моррисона
+    const diag = new Array(n).fill(4);
+    diag[0] = 3;
+    diag[n - 1] = 3;
+
+    const solveTridiag = (rhs) => {
+      const c = new Array(n).fill(0);
+      const d = new Array(n).fill(0);
+      c[0] = 1 / diag[0];
+      d[0] = rhs[0] / diag[0];
+      for (let i = 1; i < n; i++) {
+        const denom = diag[i] - c[i - 1];
+        c[i] = i < n - 1 ? 1 / denom : 0;
+        d[i] = (rhs[i] - d[i - 1]) / denom;
+      }
+      const x = new Array(n);
+      x[n - 1] = d[n - 1];
+      for (let i = n - 2; i >= 0; i--) {
+        x[i] = d[i] - c[i] * x[i + 1];
+      }
+      return x;
+    };
+
+    const u = new Array(n).fill(0);
+    u[0] = 1;
+    u[n - 1] = 1;
+    const z = solveTridiag(u);
+
+    const solvePeriodicAxis = (coords) => {
+      const rhs = coords.map(v => 6 * v);
+      const y = solveTridiag(rhs);
+      const factor = (y[0] + y[n - 1]) / (1 + z[0] + z[n - 1]);
+      return y.map((yi, idx) => yi - factor * z[idx]);
+    };
+
+    const cx = solvePeriodicAxis(Q.map(p => p.x));
+    const cy = solvePeriodicAxis(Q.map(p => p.y));
+    const C = cx.map((x, idx) => ({ x, y: cy[idx] }));
+
+    // Приводим периодический сплайн к зажатому узловому вектору [0,0,0,0, 1..n-1, n,n,n,n]
+    const controlPoints = [
+      { x: Q[0].x, y: Q[0].y },
+      { x: (2 * C[0].x + C[1].x) / 3, y: (2 * C[0].y + C[1].y) / 3 }
+    ];
+    for (let i = 1; i < n; i++) {
+      controlPoints.push(C[i]);
+    }
+    controlPoints.push(
+      { x: (C[n - 1].x + 2 * C[0].x) / 3, y: (C[n - 1].y + 2 * C[0].y) / 3 },
+      { x: Q[0].x, y: Q[0].y }
+    );
+
+    const knots = [0, 0, 0, 0];
+    for (let i = 1; i < n; i++) knots.push(i);
+    knots.push(n, n, n, n);
+
+    const fitLoopPoints = [...Q, Q[0]];
+    return { fitLoopPoints, controlPoints, knots };
+  }
+
+  /**
+   * Сформировать DXF сущность сплайна (SPLINE) с узлами, контрольными и опорными точками
    */
   static splineToDxf(points, layerName, sampleStep = 10) {
     if (!points || points.length === 0) return "";
-
-    const fitPoints = [];
-    const isClosed = Math.hypot(points[0].x - points[points.length - 1].x, points[0].y - points[points.length - 1].y) < 1e-6;
-    const N = isClosed ? points.length - 1 : points.length;
-    for (let i = 0; i < N; i += sampleStep) {
-      fitPoints.push(points[i]);
-    }
-    fitPoints.push(points[0]);
+    const { fitLoopPoints, controlPoints, knots } = this.buildClosedCubicSpline(points, sampleStep);
 
     let s = "0\nSPLINE\n";
     s += `8\n${layerName}\n`;
     s += "210\n0.0\n220\n0.0\n230\n1.0\n";
-    s += "70\n1033\n"; // closed + planar + fit points
-    s += "71\n3\n";    // Степень 3
-    s += "72\n0\n";    // Knots
-    s += "73\n0\n";    // Control points
-    s += `74\n${fitPoints.length}\n`; // Число опорных точек
-    s += "44\n0.0000000001\n";
+    s += "70\n9\n"; // closed (1) + planar (8)
+    s += "71\n3\n"; // Степень 3
+    s += `72\n${knots.length}\n`;
+    s += `73\n${controlPoints.length}\n`;
+    s += `74\n${fitLoopPoints.length}\n`;
+    s += "42\n0.0000001\n43\n0.0000001\n44\n0.0000000001\n";
 
-    for (let i = 0; i < fitPoints.length; i++) {
-      s += `11\n${fitPoints[i].x.toFixed(4)}\n`;
-      s += `21\n${fitPoints[i].y.toFixed(4)}\n`;
+    for (let i = 0; i < knots.length; i++) {
+      s += `40\n${knots[i].toFixed(6)}\n`;
+    }
+    for (let i = 0; i < controlPoints.length; i++) {
+      s += `10\n${controlPoints[i].x.toFixed(6)}\n`;
+      s += `20\n${controlPoints[i].y.toFixed(6)}\n`;
+      s += "30\n0.0\n";
+    }
+    for (let i = 0; i < fitLoopPoints.length; i++) {
+      s += `11\n${fitLoopPoints[i].x.toFixed(6)}\n`;
+      s += `21\n${fitLoopPoints[i].y.toFixed(6)}\n`;
       s += "31\n0.0\n";
     }
     return s;
@@ -413,15 +895,16 @@ export class DxfExporter {
    * Сформировать DXF сущность полилинии
    */
   static polylineToDxf(points, layerName) {
+    const cleanPts = this._dedupeClosedPoints(points);
     let s = "0\nPOLYLINE\n";
     s += `8\n${layerName}\n`;
     s += "66\n1\n70\n1\n"; // 70=1 замкнутая полилиния
     s += "10\n0.0\n20\n0.0\n30\n0.0\n";
-    for (let i = 0; i < points.length; i++) {
+    for (let i = 0; i < cleanPts.length; i++) {
       s += "0\nVERTEX\n";
       s += `8\n${layerName}\n`;
-      s += `10\n${points[i].x.toFixed(4)}\n`;
-      s += `20\n${points[i].y.toFixed(4)}\n`;
+      s += `10\n${cleanPts[i].x.toFixed(4)}\n`;
+      s += `20\n${cleanPts[i].y.toFixed(4)}\n`;
       s += "30\n0.0\n";
     }
     s += "0\nSEQEND\n";
@@ -442,6 +925,57 @@ export class DxfExporter {
   }
 
   /**
+   * Построить точный замкнутый контур отверстия вала с лыской (D-cut) из двух дуг и хорды
+   */
+  static _buildDcutVertices(rShaft, cutDepth, offsetX = 0, offsetY = 0) {
+    const flatDist = rShaft - cutDepth;
+    if (flatDist <= 0 || flatDist >= rShaft) return null;
+
+    const angle = Math.acos(flatDist / rShaft);
+    const yCut = rShaft * Math.sin(angle);
+    const arcBulge = Math.tan((Math.PI - angle) / 4);
+
+    return [
+      { x: offsetX + flatDist, y: offsetY + yCut, bulge: arcBulge },
+      { x: offsetX - rShaft, y: offsetY, bulge: arcBulge },
+      { x: offsetX + flatDist, y: offsetY - yCut, bulge: 0 }
+    ];
+  }
+
+  /**
+   * Экспорт детали-эксцентрика (отверстие вала + шейки кулачков) в DxfDocument
+   */
+  static emitEccentricCam(doc, eccentric, E, dualDisc, offsetX = 0, offsetY = 0, layers = null) {
+    const shaftLayer = layers ? layers.shaft : "MOTOR_SHAFT";
+    const lobe1Layer = layers ? layers.lobe1 : "ECCENTRIC_CAM";
+    const lobe2Layer = layers ? layers.lobe2 : "ECCENTRIC_CAM";
+
+    const rShaft = eccentric.shaftD / 2;
+    const rBearingId = eccentric.bearingId / 2;
+
+    // Отверстие под вал двигателя в (offsetX, offsetY)
+    if (eccentric.hasDcut) {
+      const cutDepth = eccentric.dcutFlat !== undefined ? eccentric.dcutFlat : 0.5;
+      const dcutVerts = this._buildDcutVertices(rShaft, cutDepth, offsetX, offsetY);
+      if (dcutVerts) {
+        doc.addLwPolyline(dcutVerts, shaftLayer, true);
+      } else {
+        doc.addCircle(offsetX, offsetY, rShaft, shaftLayer);
+      }
+    } else {
+      doc.addCircle(offsetX, offsetY, rShaft, shaftLayer);
+    }
+
+    // Шейка 1: центр (+E, 0)
+    doc.addCircle(offsetX + E, offsetY, rBearingId, lobe1Layer);
+
+    // Шейка 2: центр (-E, 0)
+    if (dualDisc) {
+      doc.addCircle(offsetX - E, offsetY, rBearingId, lobe2Layer);
+    }
+  }
+
+  /**
    * Экспорт детали-эксцентрика (отверстие вала + шейки кулачков)
    */
   static formatEccentricCam(eccentric, E, dualDisc, offsetX = 0, offsetY = 0) {
@@ -449,19 +983,11 @@ export class DxfExporter {
     const rShaft = eccentric.shaftD / 2;
     const rBearingId = eccentric.bearingId / 2;
 
-    // Отверстие под вал двигателя в (offsetX, offsetY)
     if (eccentric.hasDcut) {
       const cutDepth = eccentric.dcutFlat !== undefined ? eccentric.dcutFlat : 0.5;
-      const flatDist = rShaft - cutDepth;
-      if (flatDist > 0 && flatDist < rShaft) {
-        const angle = Math.acos(flatDist / rShaft);
-        s += "0\nPOLYLINE\n8\nMOTOR_SHAFT\n66\n1\n70\n1\n10\n0.0\n20\n0.0\n30\n0.0\n";
-        const steps = 36;
-        for (let i = 0; i <= steps; i++) {
-          const a = angle + ((2 * Math.PI - 2 * angle) * i) / steps;
-          s += `0\nVERTEX\n8\nMOTOR_SHAFT\n10\n${(offsetX + rShaft * Math.cos(a)).toFixed(4)}\n20\n${(offsetY + rShaft * Math.sin(a)).toFixed(4)}\n30\n0.0\n`;
-        }
-        s += "0\nSEQEND\n";
+      const dcutVerts = this._buildDcutVertices(rShaft, cutDepth, offsetX, offsetY);
+      if (dcutVerts) {
+        s += this.biArcsToDxf(dcutVerts, "MOTOR_SHAFT");
       } else {
         s += this.circleToDxf(offsetX, offsetY, rShaft, "MOTOR_SHAFT");
       }
@@ -469,10 +995,7 @@ export class DxfExporter {
       s += this.circleToDxf(offsetX, offsetY, rShaft, "MOTOR_SHAFT");
     }
 
-    // Шейка 1: центр (+E, 0)
     s += this.circleToDxf(offsetX + E, offsetY, rBearingId, "ECCENTRIC_CAM");
-
-    // Шейка 2: центр (-E, 0)
     if (dualDisc) {
       s += this.circleToDxf(offsetX - E, offsetY, rBearingId, "ECCENTRIC_CAM");
     }
@@ -484,9 +1007,6 @@ export class DxfExporter {
    * Сгенерировать отдельный чистый чертёж детали "Эксцентрик" (кулачок на вал)
    */
   static generateEccentricOnly(eccentric, E, dualDisc = true) {
-    let dxf = "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n0\nENDSEC\n";
-    dxf += "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n3\n";
-
     const layers = [
       { name: "0", color: 7 },
       { name: "MOTOR_SHAFT_BORE", color: 3 },
@@ -494,44 +1014,13 @@ export class DxfExporter {
       { name: "ECCENTRIC_LOBE_2", color: 6 }
     ];
 
-    for (const l of layers) {
-      dxf += `0\nLAYER\n2\n${l.name}\n70\n0\n62\n${l.color}\n6\nCONTINUOUS\n`;
-    }
-    dxf += "0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n";
-
-    const rShaft = eccentric.shaftD / 2;
-    const rBearingId = eccentric.bearingId / 2;
-
-    // Отверстие под вал
-    if (eccentric.hasDcut) {
-      const cutDepth = eccentric.dcutFlat !== undefined ? eccentric.dcutFlat : 0.5;
-      const flatDist = rShaft - cutDepth;
-      if (flatDist > 0 && flatDist < rShaft) {
-        const angle = Math.acos(flatDist / rShaft);
-        dxf += "0\nPOLYLINE\n8\nMOTOR_SHAFT_BORE\n66\n1\n70\n1\n10\n0.0\n20\n0.0\n30\n0.0\n";
-        const steps = 36;
-        for (let i = 0; i <= steps; i++) {
-          const a = angle + ((2 * Math.PI - 2 * angle) * i) / steps;
-          dxf += `0\nVERTEX\n8\nMOTOR_SHAFT_BORE\n10\n${(rShaft * Math.cos(a)).toFixed(4)}\n20\n${(rShaft * Math.sin(a)).toFixed(4)}\n30\n0.0\n`;
-        }
-        dxf += "0\nSEQEND\n";
-      } else {
-        dxf += this.circleToDxf(0, 0, rShaft, "MOTOR_SHAFT_BORE");
-      }
-    } else {
-      dxf += this.circleToDxf(0, 0, rShaft, "MOTOR_SHAFT_BORE");
-    }
-
-    // Шейка 1: (+E, 0)
-    dxf += this.circleToDxf(E, 0, rBearingId, "ECCENTRIC_LOBE_1");
-
-    // Шейка 2: (-E, 0)
-    if (dualDisc) {
-      dxf += this.circleToDxf(-E, 0, rBearingId, "ECCENTRIC_LOBE_2");
-    }
-
-    dxf += "0\nENDSEC\n0\nEOF\n";
-    return dxf;
+    const doc = new DxfDocument("AC1015", layers);
+    this.emitEccentricCam(doc, eccentric, E, dualDisc, 0, 0, {
+      shaft: "MOTOR_SHAFT_BORE",
+      lobe1: "ECCENTRIC_LOBE_1",
+      lobe2: "ECCENTRIC_LOBE_2"
+    });
+    return doc.toString();
   }
 
   /**
@@ -554,10 +1043,6 @@ export class DxfExporter {
 
     const sol = compoundSolution;
     const acadVer = curveType === "polyline" ? "AC1009" : "AC1015";
-    let dxf = "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\n" + acadVer + "\n0\nENDSEC\n";
-
-    // Таблица слоев
-    dxf += "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n7\n";
     const layers = [
       { name: "0", color: 7 },
       { name: "STATOR1_ROLLERS", color: 3 }, // Зеленый
@@ -567,37 +1052,32 @@ export class DxfExporter {
       { name: "DOWEL_HOLES", color: 7 },     // Белый
       { name: "BORE_HOLE", color: 1 }        // Красный
     ];
-    for (const l of layers) {
-      dxf += `0\nLAYER\n2\n${l.name}\n70\n0\n62\n${l.color}\n6\nCONTINUOUS\n`;
-    }
-    dxf += "0\nENDTAB\n0\nENDSEC\n";
 
-    // Секция сущностей
-    dxf += "0\nSECTION\n2\nENTITIES\n";
+    const doc = new DxfDocument(acadVer, layers);
 
     const boreRadius = sol.camBore / 2;
     const E = sol.E;
 
     if (exportMode === "disc1_only") {
       // Только Венец 1 в (0,0)
-      dxf += this.profileCurveToDxf(sol.stage1.points, "COMPOUND_DISC_1", curveType, biarcTolerance);
+      this.emitDiscCurve(doc, sol.stage1.points, "COMPOUND_DISC_1", curveType, biarcTolerance);
       if (includeBore) {
-        dxf += this.circleToDxf(0, 0, boreRadius, "BORE_HOLE");
+        doc.addCircle(0, 0, boreRadius, "BORE_HOLE");
       }
       if (includeDowels && sol.useDowelPins && sol.dowelPins) {
         for (const p of sol.dowelPins) {
-          dxf += this.circleToDxf(p.x, p.y, p.radius, "DOWEL_HOLES");
+          doc.addCircle(p.x, p.y, p.radius, "DOWEL_HOLES");
         }
       }
     } else if (exportMode === "disc2_only") {
       // Только Венец 2 в (0,0)
-      dxf += this.profileCurveToDxf(sol.stage2.points, "COMPOUND_DISC_2", curveType, biarcTolerance);
+      this.emitDiscCurve(doc, sol.stage2.points, "COMPOUND_DISC_2", curveType, biarcTolerance);
       if (includeBore) {
-        dxf += this.circleToDxf(0, 0, boreRadius, "BORE_HOLE");
+        doc.addCircle(0, 0, boreRadius, "BORE_HOLE");
       }
       if (includeDowels && sol.useDowelPins && sol.dowelPins) {
         for (const p of sol.dowelPins) {
-          dxf += this.circleToDxf(p.x, p.y, p.radius, "DOWEL_HOLES");
+          doc.addCircle(p.x, p.y, p.radius, "DOWEL_HOLES");
         }
       }
     } else if (exportMode === "sheet_layout") {
@@ -608,73 +1088,72 @@ export class DxfExporter {
       const spacingY = (R1 + R2) * 1.35;
 
       // 1. Венец 1 в (0, 0)
-      dxf += this.profileCurveToDxf(sol.stage1.points, "COMPOUND_DISC_1", curveType, biarcTolerance);
-      dxf += this.circleToDxf(0, 0, boreRadius, "BORE_HOLE");
+      this.emitDiscCurve(doc, sol.stage1.points, "COMPOUND_DISC_1", curveType, biarcTolerance);
+      doc.addCircle(0, 0, boreRadius, "BORE_HOLE");
       if (sol.useDowelPins && sol.dowelPins) {
         for (const p of sol.dowelPins) {
-          dxf += this.circleToDxf(p.x, p.y, p.radius, "DOWEL_HOLES");
+          doc.addCircle(p.x, p.y, p.radius, "DOWEL_HOLES");
         }
       }
 
       // 2. Венец 2 в (spacingX, 0)
       const d2Pts = sol.stage2.points.map(pt => ({ x: pt.x + spacingX, y: pt.y }));
-      dxf += this.profileCurveToDxf(d2Pts, "COMPOUND_DISC_2", curveType, biarcTolerance);
-      dxf += this.circleToDxf(spacingX, 0, boreRadius, "BORE_HOLE");
+      this.emitDiscCurve(doc, d2Pts, "COMPOUND_DISC_2", curveType, biarcTolerance);
+      doc.addCircle(spacingX, 0, boreRadius, "BORE_HOLE");
       if (sol.useDowelPins && sol.dowelPins) {
         for (const p of sol.dowelPins) {
-          dxf += this.circleToDxf(p.x + spacingX, p.y, p.radius, "DOWEL_HOLES");
+          doc.addCircle(p.x + spacingX, p.y, p.radius, "DOWEL_HOLES");
         }
       }
 
       // 3. Статор 1 ролики в (0, spacingY)
       for (const r of sol.stator1Rollers) {
-        dxf += this.circleToDxf(r.x, r.y + spacingY, r.radius, "STATOR1_ROLLERS");
+        doc.addCircle(r.x, r.y + spacingY, r.radius, "STATOR1_ROLLERS");
       }
 
       // 4. Ролики кольца выхода в (spacingX, spacingY)
       for (const r of sol.outputRingRollers) {
-        dxf += this.circleToDxf(r.x + spacingX, r.y + spacingY, r.radius, "OUTPUT_ROLLERS");
+        doc.addCircle(r.x + spacingX, r.y + spacingY, r.radius, "OUTPUT_ROLLERS");
       }
     } else {
       // 'assembly' (по умолчанию)
       if (includeStator1 && sol.stator1Rollers) {
         for (const r of sol.stator1Rollers) {
-          dxf += this.circleToDxf(r.x, r.y, r.radius, "STATOR1_ROLLERS");
+          doc.addCircle(r.x, r.y, r.radius, "STATOR1_ROLLERS");
         }
       }
       if (includeOutputRing && sol.outputRingRollers) {
         for (const r of sol.outputRingRollers) {
-          dxf += this.circleToDxf(r.x, r.y, r.radius, "OUTPUT_ROLLERS");
+          doc.addCircle(r.x, r.y, r.radius, "OUTPUT_ROLLERS");
         }
       }
 
       // Венец 1 на (+E, 0)
       if (includeDisc1 && sol.stage1) {
         const d1Pts = sol.stage1.points.map(pt => ({ x: pt.x + E, y: pt.y }));
-        dxf += this.profileCurveToDxf(d1Pts, "COMPOUND_DISC_1", curveType, biarcTolerance);
+        this.emitDiscCurve(doc, d1Pts, "COMPOUND_DISC_1", curveType, biarcTolerance);
       }
 
       // Венец 2 на (+E, 0)
       if (includeDisc2 && sol.stage2) {
         const d2Pts = sol.stage2.points.map(pt => ({ x: pt.x + E, y: pt.y }));
-        dxf += this.profileCurveToDxf(d2Pts, "COMPOUND_DISC_2", curveType, biarcTolerance);
+        this.emitDiscCurve(doc, d2Pts, "COMPOUND_DISC_2", curveType, biarcTolerance);
       }
 
       // Центральное отверстие на (+E, 0)
       if (includeBore) {
-        dxf += this.circleToDxf(E, 0, boreRadius, "BORE_HOLE");
+        doc.addCircle(E, 0, boreRadius, "BORE_HOLE");
       }
 
       // Штифты сопряжения на (+E, 0)
       if (includeDowels && sol.useDowelPins && sol.dowelPins) {
         for (const p of sol.dowelPins) {
-          dxf += this.circleToDxf(p.x + E, p.y, p.radius, "DOWEL_HOLES");
+          doc.addCircle(p.x + E, p.y, p.radius, "DOWEL_HOLES");
         }
       }
     }
 
-    dxf += "0\nENDSEC\n0\nEOF\n";
-    return dxf;
+    return doc.toString();
   }
 
   /**
